@@ -1,0 +1,693 @@
+#!/usr/bin/env bash
+# proxy-terryhosft-server — gestión de proxies dinámicos en el VPS (Oracle).
+#
+# Cada proxy es un proceso tunnel-server aislado:
+#   - HTTP local (para Nginx): 127.0.0.1:<server_http_port>
+#   - Control de clientes:     127.0.0.1:<server_control_port>
+#   - Sitio Nginx:             /etc/nginx/sites-available/<fqdn>.conf
+#   - Servicio systemd:        proxyterry-<subdominio>.service
+#
+# Uso:
+#   proxy-terryhosft-server init
+#   proxy-terryhosft-server list [--json]
+#   proxy-terryhosft-server dns-list [proveedor]
+#   proxy-terryhosft-server add <subdominio> [proveedor]
+#   proxy-terryhosft-server stop <subdominio>
+#   proxy-terryhosft-server start <subdominio>
+#   proxy-terryhosft-server remove <subdominio>
+set -euo pipefail
+
+BASE_DIR="${PROXY_TERRYHOSFT_HOME:-$HOME/proxy-terryhosft}"
+ENV_FILE="${PROXY_TERRYHOSFT_ENV:-$BASE_DIR/server.env}"
+STATE_FILE="$BASE_DIR/state.json"
+TMP_DIR="$BASE_DIR/tmp"
+
+BASE_DOMAIN="terryhosft.com"
+SSL_CERT="/etc/letsencrypt/live/terryhosft.com/fullchain.pem"
+SSL_KEY="/etc/letsencrypt/live/terryhosft.com/privkey.pem"
+PUBLIC_IP=""
+HOSTINGER_TOKEN=""
+CLOUDFLARE_API_TOKEN=""
+DNS_PROVIDER="hostinger"
+SERVER_HTTP_MIN=19100
+SERVER_HTTP_MAX=19199
+SERVER_CONTROL_MIN=19200
+SERVER_CONTROL_MAX=19299
+
+NGINX_AVAILABLE="/etc/nginx/sites-available"
+NGINX_ENABLED="/etc/nginx/sites-enabled"
+TUNNEL_BIN="/usr/local/bin/tunnel-server"
+TUNNEL_ENV="/etc/tunnel-server/tunnel.env"
+LEGACY_HTTP_PORT=19007
+LEGACY_CONTROL_PORT=7000
+LEGACY_SERVICE="go-proxy"
+
+SUDO="sudo -n"
+
+# ------------------------------------------------------------------ utilidades
+log()  { printf '[proxy-terryhosft] %s\n' "$*" >&2; }
+die()  { printf '[proxy-terryhosft] ERROR: %s\n' "$*" >&2; exit 1; }
+now()  { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+load_env() {
+  mkdir -p "$BASE_DIR" "$TMP_DIR"
+  if [[ -r "$ENV_FILE" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    set +a
+  elif [[ -r "$HOME/cerbot-sudomanis/proxy-manager.env" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$HOME/cerbot-sudomanis/proxy-manager.env"
+    set +a
+  fi
+  BASE_DOMAIN="${BASE_DOMAIN:-terryhosft.com}"
+  SSL_CERT="${SSL_CERT:-/etc/letsencrypt/live/${BASE_DOMAIN}/fullchain.pem}"
+  SSL_KEY="${SSL_KEY:-/etc/letsencrypt/live/${BASE_DOMAIN}/privkey.pem}"
+  DNS_PROVIDER="${DNS_PROVIDER:-hostinger}"
+  SERVER_HTTP_MIN="${SERVER_HTTP_MIN:-19100}"
+  SERVER_HTTP_MAX="${SERVER_HTTP_MAX:-19199}"
+  SERVER_CONTROL_MIN="${SERVER_CONTROL_MIN:-19200}"
+  SERVER_CONTROL_MAX="${SERVER_CONTROL_MAX:-19299}"
+}
+
+is_valid_subdomain() {
+  [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
+}
+
+validate_subdomain() {
+  local sub="$1"
+  sub="$(printf '%s' "$sub" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  is_valid_subdomain "$sub" || die "subdominio inválido: $sub"
+  printf '%s' "$sub"
+}
+
+service_name() {
+  if [[ "$1" == "legacy" ]]; then
+    printf '%s' "$LEGACY_SERVICE"
+  else
+    printf 'proxyterry-%s' "$2"
+  fi
+}
+
+unit_name() { printf 'proxyterry-%s.service' "$1"; }
+
+# -------------------------------------------------------------------- estado
+ensure_state() {
+  [[ -f "$STATE_FILE" ]] || printf '{"proxies":{}}\n' > "$STATE_FILE"
+  if ! jq -e '.proxies' "$STATE_FILE" >/dev/null 2>&1; then
+    printf '{"proxies":{}}\n' > "$STATE_FILE"
+  fi
+}
+
+state_write() {
+  local tmp="$STATE_FILE.tmp.$$"
+  cat > "$tmp"
+  mv "$tmp" "$STATE_FILE"
+}
+
+state_get_entry() {
+  jq -c --arg s "$1" '.proxies[$s] // empty' "$STATE_FILE"
+}
+
+state_has() {
+  jq -e --arg s "$1" '.proxies[$s] != null' "$STATE_FILE" >/dev/null 2>&1
+}
+
+state_uses_port() {
+  local port="$1"
+  jq -e --argjson p "$port" '
+    .proxies | to_entries | map(
+      (.value.server_http_port == $p) or (.value.server_control_port == $p)
+    ) | any
+  ' "$STATE_FILE" >/dev/null 2>&1
+}
+
+state_set_entry() {
+  local sub="$1" entry="$2"
+  local tmp="$STATE_FILE.tmp.$$"
+  jq --arg s "$sub" --argjson e "$entry" '.proxies[$s] = $e' "$STATE_FILE" > "$tmp"
+  mv "$tmp" "$STATE_FILE"
+}
+
+state_update_entry() {
+  local sub="$1" patch="$2"
+  local tmp="$STATE_FILE.tmp.$$"
+  jq --arg s "$sub" --argjson p "$patch" '.proxies[$s] = ((.proxies[$s] // {}) + $p)' "$STATE_FILE" > "$tmp"
+  mv "$tmp" "$STATE_FILE"
+}
+
+state_delete_entry() {
+  local sub="$1"
+  local tmp="$STATE_FILE.tmp.$$"
+  jq --arg s "$sub" 'del(.proxies[$s])' "$STATE_FILE" > "$tmp"
+  mv "$tmp" "$STATE_FILE"
+}
+
+# Detecta proxies heredados (p.ej. amazonia apuntando a 127.0.0.1:19007).
+import_legacy() {
+  local conf fqdn sub port existing
+  for conf in "$NGINX_ENABLED"/*.conf; do
+    [[ (-e "$conf") || (-L "$conf") ]] || continue
+    fqdn="$($SUDO grep -oP 'server_name\s+\K[^;]+' "$conf" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+    [[ -n "$fqdn" ]] || continue
+    port="$($SUDO grep -oP 'proxy_pass\s+http://127\.0\.0\.1:\K[0-9]+' "$conf" 2>/dev/null | head -n1 || true)"
+    [[ "$port" == "$LEGACY_HTTP_PORT" ]] || continue
+    case "$fqdn" in
+      *".${BASE_DOMAIN}") sub="${fqdn%".${BASE_DOMAIN}"}" ;;
+      *) continue ;;
+    esac
+    is_valid_subdomain "$sub" || continue
+    state_has "$sub" && continue
+    existing="$(cat "$STATE_FILE")"
+    jq --arg s "$sub" --arg f "$fqdn" \
+       --argjson hp "$LEGACY_HTTP_PORT" --argjson cp "$LEGACY_CONTROL_PORT" \
+       --arg svc "$LEGACY_SERVICE" --arg ts "$(now)" \
+       '.proxies[$s] = {
+          subdomain: $s,
+          fqdn: $f,
+          server_http_port: $hp,
+          server_control_port: $cp,
+          provider: "hostinger",
+          legacy: true,
+          service: $svc,
+          stopped: false,
+          created_at: $ts
+        }' <<<"$existing" > "$STATE_FILE.tmp.$$"
+    mv "$STATE_FILE.tmp.$$" "$STATE_FILE"
+    log "Proxy heredado detectado: $fqdn (http=$LEGACY_HTTP_PORT control=$LEGACY_CONTROL_PORT)"
+  done
+}
+
+# ------------------------------------------------------------------ puertos
+port_in_use() {
+  local port="$1"
+  ss -H -ltn "sport = :$port" 2>/dev/null | grep -q . && return 0
+  ss -H -lun "sport = :$port" 2>/dev/null | grep -q . && return 0
+  return 1
+}
+
+pick_port() {
+  local min="$1" max="$2" kind="$3" p
+  for (( p=min; p<=max; p++ )); do
+    state_uses_port "$p" && continue
+    port_in_use "$p" && continue
+    printf '%s' "$p"
+    return 0
+  done
+  die "no hay puertos libres en el rango ${min}-${max} para ${kind}"
+}
+
+# ---------------------------------------------------------------------- DNS
+provider_valid() {
+  case "$1" in
+    hostinger|cloudflare) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+require_dns_provider() {
+  local provider="${1:-$DNS_PROVIDER}"
+  provider_valid "$provider" || die "proveedor DNS no soportado: $provider (usa hostinger o cloudflare)"
+  printf '%s' "$provider"
+}
+
+dns_list() {
+  local provider
+  provider="$(require_dns_provider "${1:-$DNS_PROVIDER}")"
+  case "$provider" in
+    hostinger)
+      [[ -n "$HOSTINGER_TOKEN" ]] || die "HOSTINGER_TOKEN no definido"
+      local body
+      body="$(curl -fsS -X GET \
+        "https://developers.hostinger.com/api/dns/v1/zones/${BASE_DOMAIN}" \
+        -H "Authorization: Bearer ${HOSTINGER_TOKEN}")" || die "no se pudo consultar DNS en Hostinger"
+      echo "$body" | jq -e 'type == "array"' >/dev/null 2>&1 || die "respuesta inesperada de Hostinger: $(echo "$body" | head -c 200)"
+      echo "$body" | jq -r '
+        [ .[] | select(.type == "A" or .type == "CNAME") | .name
+          | select(. != "*" and . != "@" and (startswith("_") | not)) ]
+        | unique | sort | .[]
+      '
+      ;;
+    cloudflare)
+      [[ -n "$CLOUDFLARE_API_TOKEN" ]] || die "CLOUDFLARE_API_TOKEN no definido"
+      local zid
+      zid="$(curl -fsS -X GET \
+        "https://api.cloudflare.com/client/v4/zones?name=${BASE_DOMAIN}&per_page=1" \
+        -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+        | jq -r '.result[0].id // empty')"
+      [[ -n "$zid" ]] || die "Cloudflare no encontró la zona ${BASE_DOMAIN}"
+      curl -fsS -X GET \
+        "https://api.cloudflare.com/client/v4/zones/${zid}/dns_records?per_page=100" \
+        -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+        | jq -r --arg domain "$BASE_DOMAIN" '
+            [ .result[] | select(.type == "A" or .type == "CNAME")
+              | .name | sub("\\." + $domain + "$"; "")
+              | select(. != "*" and . != "@" and (startswith("_") | not)) ]
+            | unique | sort | .[]
+          '
+      ;;
+  esac
+}
+
+dns_ensure_hostinger() {
+  local sub="$1" fqdn="$2" ip="$3"
+  [[ -n "$HOSTINGER_TOKEN" ]] || die "HOSTINGER_TOKEN no definido"
+  [[ -n "$ip" ]] || die "PUBLIC_IP no definido para crear DNS"
+  local existing any_record current overwrite payload resp code body
+  existing="$(curl -fsS -X GET \
+    "https://developers.hostinger.com/api/dns/v1/zones/${BASE_DOMAIN}" \
+    -H "Authorization: Bearer ${HOSTINGER_TOKEN}")" || die "no se pudo consultar DNS en Hostinger"
+  echo "$existing" | jq -e 'type == "array"' >/dev/null 2>&1 || die "Hostinger no devolvió la zona ${BASE_DOMAIN}"
+  any_record="$(echo "$existing" | jq -r --arg n "$sub" '[.[] | select(.name == $n)] | length')"
+  current="$(echo "$existing" | jq -r --arg n "$sub" '
+    [ .[] | select(.name == $n and .type == "A") | .records[]?.content ] | first // empty
+  ')"
+  if [[ "$current" == "$ip" ]]; then
+    log "DNS ya apunta a ${ip}: ${fqdn}"
+    return 0
+  fi
+  overwrite="false"
+  [[ "$any_record" != "0" ]] && overwrite="true"
+  payload="$(jq -n --argjson ov "$overwrite" --arg n "$sub" --arg ip "$ip" '{
+    overwrite: $ov,
+    zone: [{ name: $n, type: "A", ttl: 14400, records: [{ content: $ip }] }]
+  }')"
+  resp="$(curl -s -w '\n%{http_code}' -X PUT \
+    "https://developers.hostinger.com/api/dns/v1/zones/${BASE_DOMAIN}" \
+    -H "Authorization: Bearer ${HOSTINGER_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d "$payload")" || die "error de red al crear DNS en Hostinger"
+  code="$(printf '%s\n' "$resp" | tail -n1)"
+  body="$(printf '%s\n' "$resp" | sed '$d')"
+  if [[ "$code" == "200" || "$code" == "201" ]]; then
+    log "DNS Hostinger OK (HTTP ${code}): ${fqdn} -> ${ip}"
+  else
+    die "Hostinger rechazó el DNS (HTTP ${code}): ${body}"
+  fi
+}
+
+dns_ensure_cloudflare() {
+  local sub="$1" fqdn="$2" ip="$3"
+  [[ -n "$CLOUDFLARE_API_TOKEN" ]] || die "CLOUDFLARE_API_TOKEN no definido"
+  [[ -n "$ip" ]] || die "PUBLIC_IP no definido para crear DNS"
+  local zid records rid current resp code body method url
+  zid="$(curl -fsS -X GET \
+    "https://api.cloudflare.com/client/v4/zones?name=${BASE_DOMAIN}&per_page=1" \
+    -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+    | jq -r '.result[0].id // empty')"
+  [[ -n "$zid" ]] || die "Cloudflare no encontró la zona ${BASE_DOMAIN}"
+  records="$(curl -fsS -X GET \
+    "https://api.cloudflare.com/client/v4/zones/${zid}/dns_records?type=A&name=${fqdn}&per_page=100" \
+    -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}")" || die "no se pudo consultar DNS en Cloudflare"
+  rid="$(echo "$records" | jq -r '.result[0].id // empty')"
+  current="$(echo "$records" | jq -r '.result[0].content // empty')"
+  if [[ -n "$rid" && "$current" == "$ip" ]]; then
+    log "DNS Cloudflare ya apunta a ${ip}: ${fqdn}"
+    return 0
+  fi
+  local payload
+  payload="$(jq -n --arg n "$fqdn" --arg ip "$ip" '{
+    type: "A", name: $n, content: $ip, ttl: 14400, proxied: false
+  }')"
+  if [[ -n "$rid" ]]; then
+    method="PUT"
+    url="https://api.cloudflare.com/client/v4/zones/${zid}/dns_records/${rid}"
+  else
+    method="POST"
+    url="https://api.cloudflare.com/client/v4/zones/${zid}/dns_records"
+  fi
+  resp="$(curl -s -w '\n%{http_code}' -X "$method" "$url" \
+    -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d "$payload")" || die "error de red al crear DNS en Cloudflare"
+  code="$(printf '%s\n' "$resp" | tail -n1)"
+  body="$(printf '%s\n' "$resp" | sed '$d')"
+  if [[ "$code" =~ ^2[0-9][0-9]$ ]] && [[ "$(echo "$body" | jq -r '.success // false')" == "true" ]]; then
+    log "DNS Cloudflare OK (HTTP ${code}): ${fqdn} -> ${ip}"
+  else
+    die "Cloudflare rechazó el DNS (HTTP ${code}): ${body}"
+  fi
+}
+
+dns_ensure() {
+  local sub="$1" provider="${2:-$DNS_PROVIDER}" fqdn="$1.${BASE_DOMAIN}"
+  provider="$(require_dns_provider "$provider")"
+  case "$provider" in
+    hostinger)  dns_ensure_hostinger "$sub" "$fqdn" "$PUBLIC_IP" ;;
+    cloudflare) dns_ensure_cloudflare "$sub" "$fqdn" "$PUBLIC_IP" ;;
+  esac
+}
+
+# ------------------------------------------------------------------- Nginx
+nginx_conf_path() { printf '%s/%s.conf' "$NGINX_AVAILABLE" "$1"; }
+nginx_link_path() { printf '%s/%s.conf' "$NGINX_ENABLED" "$1"; }
+
+render_nginx() {
+  local sub="$1" http_port="$2"
+  local fqdn="${sub}.${BASE_DOMAIN}"
+  local conf avail link tmp="$TMP_DIR/nginx-${sub}.conf.$$"
+  conf="$(nginx_conf_path "$fqdn")"
+  avail="$NGINX_AVAILABLE"
+  link="$(nginx_link_path "$fqdn")"
+  cat > "$tmp" <<EOF
+server {
+    listen 443 ssl;
+    server_name ${fqdn};
+
+    ssl_certificate     ${SSL_CERT};
+    ssl_certificate_key ${SSL_KEY};
+
+    client_max_body_size 80m;
+
+    location / {
+        proxy_pass http://127.0.0.1:${http_port};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+EOF
+  $SUDO install -o root -g root -m 0644 "$tmp" "$conf"
+  rm -f "$tmp"
+  $SUDO ln -sf "$conf" "$link"
+}
+
+reload_nginx() {
+  $SUDO nginx -t >/dev/null 2>&1 || {
+    $SUDO nginx -t >&2 || true
+    die "configuración de Nginx inválida"
+  }
+  $SUDO systemctl reload nginx
+}
+
+# ------------------------------------------------------------------ systemd
+render_systemd() {
+  local sub="$1" http_port="$2" control_port="$3"
+  local unit tmp="$TMP_DIR/unit-${sub}.service.$$"
+  unit="$(unit_name "$sub")"
+  cat > "$tmp" <<EOF
+[Unit]
+Description=proxy-terryhosft reverse tunnel (${sub}.${BASE_DOMAIN})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tunnel
+Group=tunnel
+EnvironmentFile=${TUNNEL_ENV}
+ExecStart=${TUNNEL_BIN} -control-addr 127.0.0.1:${control_port} -http-addr 127.0.0.1:${http_port} -domain ${BASE_DOMAIN}
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  $SUDO install -o root -g root -m 0644 "$tmp" "/etc/systemd/system/${unit}"
+  rm -f "$tmp"
+  $SUDO systemctl daemon-reload
+  $SUDO systemctl enable "$unit" >/dev/null 2>&1 || true
+  $SUDO systemctl restart "$unit"
+}
+
+# ------------------------------------------------------------------- acciones
+cmd_init() {
+  ensure_state
+  import_legacy
+  if [[ "${1:-}" == "--json" ]]; then
+    cmd_list --json
+  else
+    log "Estado inicializado en ${STATE_FILE}"
+  fi
+}
+
+cmd_list() {
+  ensure_state
+  import_legacy
+  local json_mode=0
+  [[ "${1:-}" == "--json" ]] && json_mode=1
+  local entries sub entry service ctrl http stopped active connected nginx_enabled out
+  out="$STATE_FILE"
+  local result="$TMP_DIR/list.$$.json"
+  cp "$out" "$result"
+  while IFS= read -r sub; do
+    [[ -n "$sub" ]] || continue
+    entry="$(state_get_entry "$sub")"
+    service="$(echo "$entry" | jq -r '.service // ("proxyterry-" + .subdomain)')"
+    ctrl="$(echo "$entry" | jq -r '.server_control_port')"
+    http="$(echo "$entry" | jq -r '.server_http_port')"
+    stopped="$(echo "$entry" | jq -r '.stopped // false')"
+    if $SUDO systemctl is-active --quiet "$service" 2>/dev/null; then active=true; else active=false; fi
+    if ss -H -tn state established "( sport = :${ctrl} )" 2>/dev/null | grep -q .; then connected=true; else connected=false; fi
+    local fqdn link
+    fqdn="$(echo "$entry" | jq -r '.fqdn')"
+    link="$(nginx_link_path "$fqdn")"
+    if [[ -e "$link" || -L "$link" ]]; then nginx_enabled=true; else nginx_enabled=false; fi
+    jq --arg s "$sub" --argjson active "$active" --argjson conn "$connected" \
+       --argjson stopped "$stopped" --argjson nginx "$nginx_enabled" \
+       '.proxies[$s] += {server_active: $active, connected: $conn, nginx_enabled: $nginx, stopped: $stopped}' \
+       "$result" > "$result.tmp.$$"
+    mv "$result.tmp.$$" "$result"
+  done < <(jq -r '.proxies | keys[]' "$STATE_FILE")
+
+  if [[ "$json_mode" -eq 1 ]]; then
+    jq --arg ip "$PUBLIC_IP" '. + {server_ip: $ip}' "$result"
+  else
+    printf '%-22s %-8s %-8s %-10s %-10s %-12s\n' "SUBDOMINIO" "HTTP" "CONTROL" "SERVICIO" "TUNEL" "NGINX"
+    jq -r '.proxies | to_entries[] | "\(.value.subdomain)\t\(.value.server_http_port)\t\(.value.server_control_port)\t\(if .value.server_active then "activo" else "inactivo" end)\t\(if .value.connected then "conectado" else "sin cliente" end)\t\(if .value.nginx_enabled then "habilitado" else "detenido" end)"' "$result" \
+      | while IFS=$'\t' read -r s h c a t n; do
+          printf '%-22s %-8s %-8s %-10s %-10s %-12s\n' "$s" "$h" "$c" "$a" "$t" "$n"
+        done
+  fi
+  rm -f "$result"
+}
+
+cmd_add() {
+  local sub provider
+  [[ $# -ge 1 ]] || die "uso: add <subdominio> [proveedor]"
+  sub="$(validate_subdomain "$1")"
+  provider="$(require_dns_provider "${2:-$DNS_PROVIDER}")"
+  ensure_state
+  import_legacy
+
+  if state_has "$sub"; then
+    die "el proxy '${sub}' ya existe"
+  fi
+
+  local fqdn="${sub}.${BASE_DOMAIN}"
+  local conf avail link
+  conf="$(nginx_conf_path "$fqdn")"
+  avail="$NGINX_AVAILABLE"
+  link="$(nginx_link_path "$fqdn")"
+  if $SUDO test -e "$conf" || $SUDO test -L "$link"; then
+    die "ya existe una configuración Nginx para ${fqdn} (no gestionada por proxy-terryhosft)"
+  fi
+
+  [[ -x "$TUNNEL_BIN" ]] || die "no existe ${TUNNEL_BIN} en el servidor"
+  $SUDO test -r "$TUNNEL_ENV" || die "no existe ${TUNNEL_ENV} (token del túnel)"
+
+  local http_port control_port
+  http_port="$(pick_port "$SERVER_HTTP_MIN" "$SERVER_HTTP_MAX" "HTTP del proxy")"
+  control_port="$(pick_port "$SERVER_CONTROL_MIN" "$SERVER_CONTROL_MAX" "control del proxy")"
+  [[ "$control_port" != "$http_port" ]] || die "colisión de puertos"
+
+  log "Asignados para ${fqdn}: HTTP=${http_port}, control=${control_port}"
+
+  local created_unit=0 created_nginx=0
+  rollback_add() {
+    log "Revirtiendo creación de ${fqdn}..."
+    $SUDO systemctl stop "$(unit_name "$sub")" 2>/dev/null || true
+    $SUDO systemctl disable "$(unit_name "$sub")" 2>/dev/null || true
+    $SUDO rm -f "/etc/systemd/system/$(unit_name "$sub")" 2>/dev/null || true
+    $SUDO systemctl daemon-reload 2>/dev/null || true
+    $SUDO rm -f "$link" "$conf" 2>/dev/null || true
+    $SUDO nginx -t >/dev/null 2>&1 && $SUDO systemctl reload nginx 2>/dev/null || true
+  }
+
+  if ! ( render_nginx "$sub" "$http_port" ); then
+    rollback_add
+    die "no se pudo crear la configuración Nginx"
+  fi
+  created_nginx=1
+
+  if ! ( reload_nginx ); then
+    rollback_add
+    die "no se pudo recargar Nginx"
+  fi
+
+  if ! ( render_systemd "$sub" "$http_port" "$control_port" ); then
+    rollback_add
+    die "no se pudo crear/iniciar el servicio systemd"
+  fi
+  created_unit=1
+
+  local entry
+  entry="$(jq -n --arg s "$sub" --arg f "$fqdn" \
+    --argjson hp "$http_port" --argjson cp "$control_port" \
+    --arg p "$provider" --arg ts "$(now)" '{
+      subdomain: $s,
+      fqdn: $f,
+      server_http_port: $hp,
+      server_control_port: $cp,
+      provider: $p,
+      legacy: false,
+      service: ("proxyterry-" + $s),
+      stopped: false,
+      created_at: $ts
+    }')"
+  state_set_entry "$sub" "$entry"
+
+  if ! ( dns_ensure "$sub" "$provider" ); then
+    state_delete_entry "$sub"
+    rollback_add
+    die "no se pudo crear el registro DNS para ${fqdn}"
+  fi
+
+  local out
+  out="$(jq -cn --arg s "$sub" --arg f "$fqdn" --arg p "$provider" \
+    --argjson hp "$http_port" --argjson cp "$control_port" \
+    --arg ip "$PUBLIC_IP" '{
+      ok: true,
+      subdomain: $s,
+      fqdn: $f,
+      provider: $p,
+      server_ip: $ip,
+      server_http_port: $hp,
+      server_control_port: $cp
+    }')"
+  log "${fqdn} creado (HTTP=${http_port}, control=${control_port})"
+  printf 'PROXY_RESULT_JSON=%s\n' "$out"
+  : "$created_unit" "$created_nginx"
+}
+
+cmd_stop() {
+  local sub
+  [[ $# -ge 1 ]] || die "uso: stop <subdominio>"
+  sub="$(validate_subdomain "$1")"
+  ensure_state
+  import_legacy
+  state_has "$sub" || die "el proxy '${sub}' no existe"
+  local entry fqdn link unit legacy
+  entry="$(state_get_entry "$sub")"
+  fqdn="$(echo "$entry" | jq -r '.fqdn')"
+  legacy="$(echo "$entry" | jq -r '.legacy // false')"
+  link="$(nginx_link_path "$fqdn")"
+  unit="$(unit_name "$sub")"
+
+  if [[ "$legacy" == "true" ]]; then
+    if $SUDO test -e "$link" || $SUDO test -L "$link"; then
+      $SUDO rm -f "$link"
+      reload_nginx
+    fi
+    log "Proxy heredado ${fqdn} detenido (sitio Nginx deshabilitado)"
+  else
+    $SUDO systemctl stop "$unit" 2>/dev/null || true
+    if $SUDO test -e "$link" || $SUDO test -L "$link"; then
+      $SUDO rm -f "$link"
+      reload_nginx
+    fi
+    log "Proxy ${fqdn} detenido"
+  fi
+  state_update_entry "$sub" '{"stopped": true}'
+  printf 'PROXY_RESULT_JSON={"ok":true,"subdomain":"%s","stopped":true}\n' "$sub"
+}
+
+cmd_start() {
+  local sub
+  [[ $# -ge 1 ]] || die "uso: start <subdominio>"
+  sub="$(validate_subdomain "$1")"
+  ensure_state
+  import_legacy
+  state_has "$sub" || die "el proxy '${sub}' no existe"
+  local entry fqdn conf link unit legacy
+  entry="$(state_get_entry "$sub")"
+  fqdn="$(echo "$entry" | jq -r '.fqdn')"
+  legacy="$(echo "$entry" | jq -r '.legacy // false')"
+  conf="$(nginx_conf_path "$fqdn")"
+  link="$(nginx_link_path "$fqdn")"
+  unit="$(unit_name "$sub")"
+
+  $SUDO test -e "$conf" || die "no existe la configuración Nginx ${conf}"
+  $SUDO ln -sf "$conf" "$link"
+  reload_nginx
+
+  if [[ "$legacy" != "true" ]]; then
+    $SUDO systemctl start "$unit"
+    $SUDO systemctl enable "$unit" >/dev/null 2>&1 || true
+  fi
+  state_update_entry "$sub" '{"stopped": false}'
+  log "Proxy ${fqdn} iniciado"
+  printf 'PROXY_RESULT_JSON={"ok":true,"subdomain":"%s","stopped":false}\n' "$sub"
+}
+
+cmd_remove() {
+  local sub
+  [[ $# -ge 1 ]] || die "uso: remove <subdominio>"
+  sub="$(validate_subdomain "$1")"
+  ensure_state
+  import_legacy
+  state_has "$sub" || die "el proxy '${sub}' no existe"
+  local entry fqdn conf link unit legacy service
+  entry="$(state_get_entry "$sub")"
+  fqdn="$(echo "$entry" | jq -r '.fqdn')"
+  legacy="$(echo "$entry" | jq -r '.legacy // false')"
+  service="$(echo "$entry" | jq -r '.service // ("proxyterry-" + .subdomain)')"
+  conf="$(nginx_conf_path "$fqdn")"
+  link="$(nginx_link_path "$fqdn")"
+  unit="$(unit_name "$sub")"
+
+  if [[ "$legacy" == "true" ]]; then
+    die "el proxy heredado ${fqdn} no se elimina automáticamente; puedes pararlo o iniciarlo"
+  fi
+
+  $SUDO systemctl stop "$unit" 2>/dev/null || true
+  $SUDO systemctl disable "$unit" 2>/dev/null || true
+  $SUDO rm -f "/etc/systemd/system/${unit}"
+  $SUDO systemctl daemon-reload
+  $SUDO rm -f "$link" "$conf"
+  reload_nginx
+  state_delete_entry "$sub"
+  log "Proxy ${fqdn} eliminado (el registro DNS no se borró)"
+  printf 'PROXY_RESULT_JSON={"ok":true,"subdomain":"%s","removed":true}\n' "$sub"
+  : "$service"
+}
+
+usage() {
+  cat >&2 <<EOF
+Uso: $0 {init|list [--json]|dns-list [proveedor]|add <subdominio> [proveedor]|stop <subdominio>|start <subdominio>|remove <subdominio>}
+EOF
+  exit 2
+}
+
+main() {
+  load_env
+  local cmd="${1:-}"
+  shift || true
+  case "$cmd" in
+    init)     cmd_init "$@" ;;
+    list)     cmd_list "$@" ;;
+    dns-list) dns_list "$@" ;;
+    add)      cmd_add "$@" ;;
+    stop)     cmd_stop "$@" ;;
+    start)    cmd_start "$@" ;;
+    remove)   cmd_remove "$@" ;;
+    *)        usage ;;
+  esac
+}
+
+main "$@"
