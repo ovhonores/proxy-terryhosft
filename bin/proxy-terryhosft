@@ -616,6 +616,9 @@ modify_port() {
   else
     validate_port_number "$new_port" || die "puerto local inválido: $new_port"
     lport="$new_port"
+    if [[ "$lport" != "$old_port" ]] && local_uses_port "$lport"; then
+      die "el puerto local ${lport} ya está asignado a otro proxy o al control local"
+    fi
     if local_port_in_use "$lport"; then
       warn "El puerto local ${lport} ya está en uso; se usará tal cual."
     fi
