@@ -1,0 +1,9 @@
+*.log
+dist/
+.env
+token
+server.env
+state.json
+tmp/
+run/
+logs/

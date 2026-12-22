@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# run-go-proxy-client — publica tu servicio local en <subdominio>.terryhosft.com
+#
+# Uso normal (sin argumentos):
+#   run-go-proxy-client
+#
+# Uso puntual:
+#   run-go-proxy-client otro-subdominio 3001
+#
+# Configuración por defecto en ~/.config/go-proxy/client.env y el token en
+# ~/.config/go-proxy/token (los crea deploy-oracle.sh).
+#
+# Por defecto abre un túnel SSH al host "oracle" y usa el puerto de control
+# del VPS sin abrirlo a Internet:
+#   ssh -L 127.0.0.1:17000:127.0.0.1:7000 oracle
+# Si prefieres conexión directa TCP/TLS, pon USE_SSH=0 y SERVER_ADDR=... en
+# client.env.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+CONFIG_DIR="${GO_PROXY_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/go-proxy}"
+
+# Carga configuración sin pisar variables ya exportadas por el usuario.
+if [[ -f "$CONFIG_DIR/client.env" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="$(printf '%s' "$key" | tr -d '[:space:]')"
+    value="${value%$'\r'}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [[ -z "${!key+x}" ]]; then
+      printf -v "$key" '%s' "$value"
+      export "${key?}"
+    fi
+  done < "$CONFIG_DIR/client.env"
+fi
+
+usage() {
+  cat <<'EOF'
+Uso: run-go-proxy-client [subdominio] [puerto-local]
+
+Ejemplos:
+  run-go-proxy-client                 # amazonia -> 127.0.0.1:3000
+  run-go-proxy-client demo 3001       # demo -> 127.0.0.1:3001
+  run-go-proxy-client --no-ssh        # conexión directa (SERVER_ADDR)
+
+Variables: SUBDOMAIN, LOCAL_PORT, SSH_HOST, USE_SSH, SERVER_ADDR,
+           REMOTE_CONTROL_PORT, LOCAL_CONTROL_PORT, TLS, INSECURE, SERVER_NAME,
+           TUNNEL_TOKEN. Config: ~/.config/go-proxy/client.env y
+           ~/.config/go-proxy/token.
+EOF
+}
+
+POSITIONAL=()
+for arg in "$@"; do
+  case "$arg" in
+    --no-ssh) USE_SSH=0 ;;
+    --ssh)    USE_SSH=1 ;;
+    -h|--help) usage; exit 0 ;;
+    -*)
+      echo "error: opción desconocida: $arg" >&2
+      usage >&2
+      exit 2
+      ;;
+    *) POSITIONAL+=("$arg") ;;
+  esac
+done
+
+SUBDOMAIN="${POSITIONAL[0]:-${SUBDOMAIN:-amazonia}}"
+LOCAL_PORT="${POSITIONAL[1]:-${LOCAL_PORT:-3000}}"
+SSH_HOST="${SSH_HOST:-oracle}"
+REMOTE_CONTROL_PORT="${REMOTE_CONTROL_PORT:-7000}"
+LOCAL_CONTROL_PORT="${LOCAL_CONTROL_PORT:-17000}"
+USE_SSH="${USE_SSH:-1}"
+DOMAIN="${DOMAIN:-terryhosft.com}"
+TLS="${TLS:-0}"
+INSECURE="${INSECURE:-0}"
+SERVER_NAME="${SERVER_NAME:-}"
+
+LOCAL_DISPLAY="$LOCAL_PORT"
+[[ "$LOCAL_DISPLAY" == *:* ]] || LOCAL_DISPLAY="127.0.0.1:$LOCAL_DISPLAY"
+
+if [[ -z "${TUNNEL_TOKEN:-}" && -r "$CONFIG_DIR/token" ]]; then
+  TUNNEL_TOKEN="$(tr -d '\r\n' < "$CONFIG_DIR/token")"
+fi
+if [[ -z "${TUNNEL_TOKEN:-}" ]]; then
+  echo "error: no hay token. Ejecuta deploy-oracle.sh o exporta TUNNEL_TOKEN." >&2
+  exit 1
+fi
+export TUNNEL_TOKEN
+
+find_client() {
+  if [[ -n "${TUNNEL_CLIENT_BIN:-}" && -x "${TUNNEL_CLIENT_BIN:-}" ]]; then
+    printf '%s\n' "$TUNNEL_CLIENT_BIN"
+  elif [[ -x "$SCRIPT_DIR/tunnel-client" ]]; then
+    printf '%s\n' "$SCRIPT_DIR/tunnel-client"
+  elif command -v tunnel-client >/dev/null 2>&1; then
+    command -v tunnel-client
+  elif [[ -x "$SCRIPT_DIR/../bin/tunnel-client" ]]; then
+    printf '%s\n' "$SCRIPT_DIR/../bin/tunnel-client"
+  elif [[ -x "$SCRIPT_DIR/../dist/tunnel-client" ]]; then
+    printf '%s\n' "$SCRIPT_DIR/../dist/tunnel-client"
+  else
+    echo "error: no encuentro el binario tunnel-client. Ejecuta deploy-oracle.sh." >&2
+    return 1
+  fi
+}
+
+CLIENT_BIN="$(find_client)"
+ARGS=(-subdomain "$SUBDOMAIN" -local "$LOCAL_PORT")
+
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+if [[ "$USE_SSH" != "1" ]]; then
+  if [[ -z "${SERVER_ADDR:-}" ]]; then
+    SERVER_ADDR="${SUBDOMAIN}.${DOMAIN}:${REMOTE_CONTROL_PORT}"
+  fi
+  [[ "$TLS" == "1" ]] && ARGS+=(-tls)
+  [[ "$INSECURE" == "1" ]] && ARGS+=(-insecure)
+  [[ -n "$SERVER_NAME" ]] && ARGS+=(-server-name "$SERVER_NAME")
+  log "conectando directo a ${SERVER_ADDR}"
+  log "publicando https://${SUBDOMAIN}.${DOMAIN} -> ${LOCAL_DISPLAY}"
+  exec "$CLIENT_BIN" "${ARGS[@]}" -server "$SERVER_ADDR"
+fi
+
+SSH_PID=""
+CLIENT_PID=""
+cleanup() {
+  trap - INT TERM EXIT
+  [[ -n "$CLIENT_PID" ]] && kill "$CLIENT_PID" 2>/dev/null || true
+  [[ -n "$SSH_PID" ]] && kill "$SSH_PID" 2>/dev/null || true
+  wait 2>/dev/null || true
+  exit 0
+}
+trap cleanup INT TERM EXIT
+
+log "publicando https://${SUBDOMAIN}.${DOMAIN} -> ${LOCAL_DISPLAY}"
+log "control vía ssh ${SSH_HOST} (127.0.0.1:${LOCAL_CONTROL_PORT} -> 127.0.0.1:${REMOTE_CONTROL_PORT})"
+
+while true; do
+  ssh -N \
+    -o ExitOnForwardFailure=yes \
+    -o ConnectTimeout=15 \
+    -o ServerAliveInterval=10 \
+    -o ServerAliveCountMax=3 \
+    -L "127.0.0.1:${LOCAL_CONTROL_PORT}:127.0.0.1:${REMOTE_CONTROL_PORT}" \
+    "$SSH_HOST" </dev/null &
+  SSH_PID=$!
+
+  sleep 1
+  if ! kill -0 "$SSH_PID" 2>/dev/null; then
+    log "no pude abrir el túnel SSH. ¿Funciona 'ssh ${SSH_HOST}' sin contraseña?"
+    wait "$SSH_PID" 2>/dev/null || true
+    SSH_PID=""
+    sleep 3
+    continue
+  fi
+
+  while kill -0 "$SSH_PID" 2>/dev/null; do
+    "$CLIENT_BIN" "${ARGS[@]}" -server "127.0.0.1:${LOCAL_CONTROL_PORT}" &
+    CLIENT_PID=$!
+
+    while kill -0 "$SSH_PID" 2>/dev/null && kill -0 "$CLIENT_PID" 2>/dev/null; do
+      sleep 1
+    done
+
+    if ! kill -0 "$SSH_PID" 2>/dev/null; then
+      break
+    fi
+
+    log "el cliente terminó; reintentando en 2s"
+    kill "$CLIENT_PID" 2>/dev/null || true
+    wait "$CLIENT_PID" 2>/dev/null || true
+    CLIENT_PID=""
+    sleep 2
+  done
+
+  log "se cayó SSH; reconectando en 2s"
+  [[ -n "$CLIENT_PID" ]] && kill "$CLIENT_PID" 2>/dev/null || true
+  wait "$CLIENT_PID" 2>/dev/null || true
+  kill "$SSH_PID" 2>/dev/null || true
+  wait "$SSH_PID" 2>/dev/null || true
+  CLIENT_PID=""
+  SSH_PID=""
+  sleep 2
+done
