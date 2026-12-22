@@ -1,0 +1,806 @@
+#!/usr/bin/env bash
+# proxy-terryhosft — manager local de túneles inversos terryhosft (tipo ngrok).
+#
+# Uso:
+#   proxy-terryhosft                      # menú interactivo
+#   proxy-terryhosft list
+#   proxy-terryhosft create <subdominio> [puerto_local] [proveedor]
+#   proxy-terryhosft stop <subdominio>
+#   proxy-terryhosft start <subdominio>
+#   proxy-terryhosft set-port <subdominio> [puerto_local]
+#   proxy-terryhosft delete <subdominio>
+#
+# Configuración: ~/.config/proxy-terryhosft/
+#   config.env                     (SSH_HOST, BASE_DOMAIN, rangos de puertos...)
+#   token                          (token compartido con el VPS)
+#   proxy-terryhosft-server        (script remoto, se copia por scp)
+#   proxy-terryhosft-client        (wrapper local ssh + tunnel-client)
+#   state.json                     (estado local: puertos locales y pids)
+set -euo pipefail
+
+CONFIG_DIR="${PROXY_TERRYHOSFT_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/proxy-terryhosft}"
+LOCAL_STATE="$CONFIG_DIR/state.json"
+CLIENT_SCRIPT="$CONFIG_DIR/proxy-terryhosft-client"
+SERVER_SCRIPT="$CONFIG_DIR/proxy-terryhosft-server"
+
+# Valores por defecto se aplican en load_config (respetando variables de entorno).
+
+# Colores
+if [[ -t 1 ]]; then
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+  C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'
+  C_CYAN=$'\033[36m'; C_MAGENTA=$'\033[35m'
+else
+  C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''; C_MAGENTA=''
+fi
+
+log()  { printf '%s\n' "$*" >&2; }
+ok()   { printf '  %s✔%s %s\n' "$C_GREEN" "$C_RESET" "$*" >&2; }
+warn() { printf '  %s⚠%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+err()  { printf '  %s✖%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+die()  { printf '%serror:%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+now()  { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+load_config() {
+  mkdir -p "$CONFIG_DIR" "$CONFIG_DIR/logs" "$CONFIG_DIR/run"
+  if [[ -f "$CONFIG_DIR/config.env" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%%#*}"
+      [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+      [[ "$line" == *=* ]] || continue
+      key="${line%%=*}"
+      value="${line#*=}"
+      key="$(printf '%s' "$key" | tr -d '[:space:]')"
+      value="${value%$'\r'}"
+      [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+      if [[ -z "${!key+x}" ]]; then
+        printf -v "$key" '%s' "$value"
+        export "${key?}"
+      fi
+    done < "$CONFIG_DIR/config.env"
+  fi
+  SSH_HOST="${SSH_HOST:-oracle}"
+  BASE_DOMAIN="${BASE_DOMAIN:-terryhosft.com}"
+  DNS_PROVIDER="${DNS_PROVIDER:-hostinger}"
+  LOCAL_PORT_MIN="${LOCAL_PORT_MIN:-19300}"
+  LOCAL_PORT_MAX="${LOCAL_PORT_MAX:-19399}"
+  LOCAL_CONTROL_MIN="${LOCAL_CONTROL_MIN:-19400}"
+  LOCAL_CONTROL_MAX="${LOCAL_CONTROL_MAX:-19499}"
+}
+
+require_tools() {
+  local missing=0 tool
+  for tool in ssh scp jq ss; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      err "falta la herramienta: $tool"
+      missing=1
+    fi
+  done
+  [[ "$missing" -eq 0 ]] || exit 1
+  [[ -f "$CLIENT_SCRIPT" ]] || die "no existe $CLIENT_SCRIPT (ejecuta scripts/install.sh)"
+  [[ -f "$SERVER_SCRIPT" ]] || die "no existe $SERVER_SCRIPT (ejecuta scripts/install.sh)"
+  [[ -x "$CLIENT_SCRIPT" ]] || chmod +x "$CLIENT_SCRIPT"
+  command -v setsid >/dev/null 2>&1 || die "falta setsid (util-linux)"
+}
+
+# ---------------------------------------------------------------- estado local
+ensure_local_state() {
+  [[ -f "$LOCAL_STATE" ]] || printf '{"proxies":{}}\n' > "$LOCAL_STATE"
+  if ! jq -e '.proxies' "$LOCAL_STATE" >/dev/null 2>&1; then
+    printf '{"proxies":{}}\n' > "$LOCAL_STATE"
+  fi
+  if ! jq -e '.proxies.amazonia' "$LOCAL_STATE" >/dev/null 2>&1 \
+     && [[ -r "$HOME/.config/go-proxy/client.env" ]]; then
+    local c_sub c_port c_control
+    c_sub="$(sed -n 's/^SUBDOMAIN=//p' "$HOME/.config/go-proxy/client.env" | head -n1 | tr -d '\r')"
+    c_port="$(sed -n 's/^LOCAL_PORT=//p' "$HOME/.config/go-proxy/client.env" | head -n1 | tr -d '\r')"
+    c_control="$(sed -n 's/^LOCAL_CONTROL_PORT=//p' "$HOME/.config/go-proxy/client.env" | head -n1 | tr -d '\r')"
+    if [[ -n "$c_sub" ]]; then
+      local tmp="$LOCAL_STATE.tmp.$$"
+      jq --arg s "$c_sub" --argjson lp "${c_port:-3000}" --argjson lc "${c_control:-17000}" \
+        '.proxies[$s] = ((.proxies[$s] // {}) + {
+          subdomain: $s, local_port: $lp, local_control_port: $lc,
+          client_pid: null, legacy: true
+        } | if (.created_at // null) == null then . + {created_at: null} else . end)' \
+        "$LOCAL_STATE" > "$tmp"
+      mv "$tmp" "$LOCAL_STATE"
+    fi
+  fi
+}
+
+local_get() {
+  jq -r --arg s "$1" --arg f "$2" '.proxies[$s][$f] // empty' "$LOCAL_STATE"
+}
+
+local_has() {
+  jq -e --arg s "$1" '.proxies[$s] != null' "$LOCAL_STATE" >/dev/null 2>&1
+}
+
+local_set_entry() {
+  local sub="$1" entry="$2" tmp="$LOCAL_STATE.tmp.$$"
+  jq --arg s "$sub" --argjson e "$entry" '.proxies[$s] = $e' "$LOCAL_STATE" > "$tmp"
+  mv "$tmp" "$LOCAL_STATE"
+}
+
+local_update_entry() {
+  local sub="$1" patch="$2" tmp="$LOCAL_STATE.tmp.$$"
+  jq --arg s "$sub" --argjson p "$patch" '.proxies[$s] = ((.proxies[$s] // {}) + $p)' "$LOCAL_STATE" > "$tmp"
+  mv "$tmp" "$LOCAL_STATE"
+}
+
+local_delete_entry() {
+  local sub="$1" tmp="$LOCAL_STATE.tmp.$$"
+  jq --arg s "$sub" 'del(.proxies[$s])' "$LOCAL_STATE" > "$tmp"
+  mv "$tmp" "$LOCAL_STATE"
+}
+
+local_uses_port() {
+  local port="$1" tmp="$LOCAL_STATE.tmp.$$"
+  cp "$LOCAL_STATE" "$tmp"
+  local r=1
+  if jq -e --argjson p "$port" '
+      .proxies | to_entries | map(
+        (.value.local_port == $p) or (.value.local_control_port == $p)
+      ) | any
+    ' "$tmp" >/dev/null 2>&1; then r=0; fi
+  rm -f "$tmp"
+  return "$r"
+}
+
+# -------------------------------------------------------------- remoto / SSH
+ensure_remote() {
+  if [[ "${REMOTE_READY:-0}" == "1" ]]; then return 0; fi
+  local local_sha remote_sha
+  local_sha="$(sha256sum "$SERVER_SCRIPT" | awk '{print $1}')"
+  remote_sha="$(ssh "$SSH_HOST" "sha256sum \$HOME/proxy-terryhosft/proxy-terryhosft-server 2>/dev/null | awk '{print \$1}'" 2>/dev/null || true)"
+  if [[ "$local_sha" != "$remote_sha" ]]; then
+    ssh "$SSH_HOST" 'mkdir -p "$HOME/proxy-terryhosft/tmp"' >/dev/null
+    scp -q "$SERVER_SCRIPT" "$SSH_HOST:proxy-terryhosft/proxy-terryhosft-server"
+    ssh "$SSH_HOST" 'chmod +x "$HOME/proxy-terryhosft/proxy-terryhosft-server"'
+  fi
+  ssh "$SSH_HOST" 'bash -s' <<'REMOTE_SETUP'
+set -e
+BASE="$HOME/proxy-terryhosft"
+mkdir -p "$BASE/tmp"
+if [[ ! -f "$BASE/server.env" ]]; then
+  tmp="$BASE/server.env.tmp.$$"
+  {
+    echo "# proxy-terryhosft server env (autogenerado)"
+    if [[ -r "$HOME/cerbot-sudomanis/proxy-manager.env" ]]; then
+      grep -E '^(BASE_DOMAIN|SSL_CERT|SSL_KEY|HOSTINGER_TOKEN|CLOUDFLARE_API_TOKEN|PUBLIC_IP)=' \
+        "$HOME/cerbot-sudomanis/proxy-manager.env" || true
+    fi
+  } > "$tmp"
+  grep -q '^BASE_DOMAIN=' "$tmp" || echo 'BASE_DOMAIN=terryhosft.com' >> "$tmp"
+  grep -q '^SSL_CERT=' "$tmp" || echo 'SSL_CERT=/etc/letsencrypt/live/terryhosft.com/fullchain.pem' >> "$tmp"
+  grep -q '^SSL_KEY=' "$tmp" || echo 'SSL_KEY=/etc/letsencrypt/live/terryhosft.com/privkey.pem' >> "$tmp"
+  grep -q '^DNS_PROVIDER=' "$tmp" || echo 'DNS_PROVIDER=hostinger' >> "$tmp"
+  grep -q '^SERVER_HTTP_MIN=' "$tmp" || echo 'SERVER_HTTP_MIN=19100' >> "$tmp"
+  grep -q '^SERVER_HTTP_MAX=' "$tmp" || echo 'SERVER_HTTP_MAX=19199' >> "$tmp"
+  grep -q '^SERVER_CONTROL_MIN=' "$tmp" || echo 'SERVER_CONTROL_MIN=19200' >> "$tmp"
+  grep -q '^SERVER_CONTROL_MAX=' "$tmp" || echo 'SERVER_CONTROL_MAX=19299' >> "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$BASE/server.env"
+fi
+if [[ ! -f "$BASE/state.json" ]]; then
+  "$BASE/proxy-terryhosft-server" init >/dev/null
+fi
+REMOTE_SETUP
+  REMOTE_READY=1
+}
+
+remote() {
+  local cmd="$1"; shift
+  local quoted=""
+  local a
+  for a in "$@"; do
+    quoted+=" $(printf '%q' "$a")"
+  done
+  ssh "$SSH_HOST" "PROXY_TERRYHOSFT_HOME=\$HOME/proxy-terryhosft bash \$HOME/proxy-terryhosft/proxy-terryhosft-server ${cmd}${quoted}"
+}
+
+fetch_remote_json() {
+  ensure_remote
+  local out
+  out="$(remote list --json)"
+  if ! jq -e '.proxies' <<<"$out" >/dev/null 2>&1; then
+    die "respuesta inválida del servidor: $out"
+  fi
+  printf '%s' "$out"
+}
+
+# ------------------------------------------------------------ puertos locales
+tcp_listening() {
+  local port="$1"
+  [[ "$port" =~ ^[0-9]+$ ]] || return 1
+  ss -H -ltn "sport = :${port}" 2>/dev/null | grep -q .
+}
+
+local_port_in_use() {
+  local port="$1"
+  tcp_listening "$port" && return 0
+  ss -H -lun "sport = :${port}" 2>/dev/null | grep -q . && return 0
+  return 1
+}
+
+pick_local_port() {
+  local kind="$1" min="$2" max="$3" p
+  for (( p=min; p<=max; p++ )); do
+    local_uses_port "$p" && continue
+    local_port_in_use "$p" && continue
+    printf '%s' "$p"
+    return 0
+  done
+  die "no hay puertos libres en el rango local ${min}-${max} para ${kind}"
+}
+
+pick_local_control_port() {
+  local reserved_app="${1:-}" p
+  for (( p=LOCAL_CONTROL_MIN; p<=LOCAL_CONTROL_MAX; p++ )); do
+    [[ "$p" == "$reserved_app" ]] && continue
+    local_uses_port "$p" && continue
+    local_port_in_use "$p" && continue
+    printf '%s' "$p"
+    return 0
+  done
+  die "no hay puertos de control local libres en ${LOCAL_CONTROL_MIN}-${LOCAL_CONTROL_MAX}"
+}
+
+validate_port_number() {
+  local p="$1"
+  [[ "$p" =~ ^[0-9]+$ ]] || return 1
+  (( p >= 1 && p <= 65535 )) || return 1
+  return 0
+}
+
+# ------------------------------------------------------------- procesos local
+client_alive() {
+  local sub="$1"
+  local pid
+  pid="$(local_get "$sub" client_pid)"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+start_client() {
+  local sub="$1" lport="$2" lctrl="$3" rctrl="$4"
+  if client_alive "$sub"; then
+    return 0
+  fi
+  mkdir -p "$CONFIG_DIR/logs" "$CONFIG_DIR/run"
+  local logf="$CONFIG_DIR/logs/${sub}.log"
+  setsid "$CLIENT_SCRIPT" "$sub" "$lport" "$lctrl" "$rctrl" "$SSH_HOST" \
+    >> "$logf" 2>&1 < /dev/null &
+  local pid=$!
+  printf '%s\n' "$pid" > "$CONFIG_DIR/run/${sub}.pid"
+  local_update_entry "$sub" "$(jq -n --argjson p "$pid" '{client_pid: $p}')"
+  log "  cliente iniciado (pid ${pid}), log: ${logf}"
+}
+
+stop_client() {
+  local sub="$1"
+  local pid
+  pid="$(local_get "$sub" client_pid)"
+  if [[ "$pid" =~ ^[0-9]+$ ]] && { kill -0 "$pid" 2>/dev/null || kill -0 -- "-$pid" 2>/dev/null; }; then
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if ! kill -0 "$pid" 2>/dev/null && ! kill -0 -- "-$pid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.2
+    done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  rm -f "$CONFIG_DIR/run/${sub}.pid"
+  if local_has "$sub"; then
+    local_update_entry "$sub" '{"client_pid": null}'
+  fi
+}
+
+wait_connected() {
+  local sub="$1" tries="${2:-10}" i out
+  for (( i=0; i<tries; i++ )); do
+    out="$(fetch_remote_json)"
+    if jq -e --arg s "$sub" '.proxies[$s].connected == true' <<<"$out" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------- tabla
+REMOTE_JSON='{"proxies":{},"server_ip":""}'
+
+refresh_remote() {
+  REMOTE_JSON="$(fetch_remote_json)"
+}
+
+show_table() {
+  refresh_remote
+  local server_ip
+  server_ip="$(jq -r '.server_ip // "-" | if . == "" then "-" else . end' <<<"$REMOTE_JSON")"
+  local subs=() sub
+  while IFS= read -r sub; do
+    [[ -n "$sub" ]] && subs+=("$sub")
+  done < <(jq -r '.proxies | keys[]' <<<"$REMOTE_JSON")
+
+  echo ""
+  printf '%s%s══════════════════════════════════════════════════════════════════════════════════════════%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
+  printf '%s%s  PROXIES TERRYHOSFT%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
+  printf '%s%s══════════════════════════════════════════════════════════════════════════════════════════%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
+  if [[ ${#subs[@]} -eq 0 ]]; then
+    echo "  No hay proxies configurados."
+  else
+    printf '  %s%-3s %-16s %-24s %-11s %-14s %-18s %-12s%s\n' \
+      "$C_BOLD" "#" "IP SERVIDOR" "SUBDOMINIO" "P. LOCAL" "P. SERVIDOR" "PROXY" "APP LOCAL" "$C_RESET"
+    printf '  %s%s%s\n' "$C_DIM" "──────────────────────────────────────────────────────────────────────────────────────────────" "$C_RESET"
+    local i=0
+    for sub in "${subs[@]}"; do
+      i=$((i+1))
+      local entry fqdn http ctrl stopped active connected lport lctrl local_entry pid proxy_state app_state port_col
+      entry="$(jq -c --arg s "$sub" '.proxies[$s]' <<<"$REMOTE_JSON")"
+      fqdn="$(jq -r '.fqdn' <<<"$entry")"
+      http="$(jq -r '.server_http_port' <<<"$entry")"
+      ctrl="$(jq -r '.server_control_port' <<<"$entry")"
+      stopped="$(jq -r '.stopped // false' <<<"$entry")"
+      active="$(jq -r '.server_active // false' <<<"$entry")"
+      connected="$(jq -r '.connected // false' <<<"$entry")"
+      port_col="${http}/${ctrl}"
+      local_entry="$(jq -c --arg s "$sub" '.proxies[$s] // {}' "$LOCAL_STATE")"
+      lport="$(jq -r '.local_port // empty' <<<"$local_entry")"
+      lctrl="$(jq -r '.local_control_port // empty' <<<"$local_entry")"
+      pid="$(jq -r '.client_pid // empty' <<<"$local_entry")"
+      if [[ -z "$lport" ]]; then lport_display="-"; else lport_display="$lport"; fi
+
+      if [[ "$stopped" == "true" ]]; then
+        proxy_state="${C_YELLOW}detenido${C_RESET}"
+      elif [[ "$connected" == "true" ]]; then
+        proxy_state="${C_GREEN}conectado${C_RESET}"
+      elif [[ "$active" == "true" ]]; then
+        proxy_state="${C_YELLOW}sin cliente${C_RESET}"
+      else
+        proxy_state="${C_RED}servicio caido${C_RESET}"
+      fi
+
+      if [[ -n "$lport" ]] && tcp_listening "$lport"; then
+        app_state="${C_GREEN}corriendo${C_RESET}"
+      else
+        app_state="${C_RED}detenida${C_RESET}"
+      fi
+
+      printf '  %-3s %-16s %-24s %-11s %-14s %-18b %-12b\n' \
+        "$i" "$server_ip" "${sub}.${BASE_DOMAIN}" "$lport_display" "$port_col" "$proxy_state" "$app_state"
+      if [[ -n "$lctrl" ]]; then
+        printf '      %sctrl local: %s   fqdn: %s   cliente pid: %s%s\n' \
+          "$C_DIM" "$lctrl" "$fqdn" "${pid:--}" "$C_RESET"
+      else
+        printf '      %sfqdn: %s   cliente pid: %s%s\n' "$C_DIM" "$fqdn" "${pid:--}" "$C_RESET"
+      fi
+    done
+  fi
+  echo ""
+  printf '  %sIP servidor: %s   pool local app: %s-%s   pool control local: %s-%s%s\n' \
+    "$C_DIM" "${server_ip:--}" "$LOCAL_PORT_MIN" "$LOCAL_PORT_MAX" "$LOCAL_CONTROL_MIN" "$LOCAL_CONTROL_MAX" "$C_RESET"
+  echo ""
+}
+
+list_subs() {
+  refresh_remote
+  jq -r '.proxies | keys[]' <<<"$REMOTE_JSON" | sort
+}
+
+select_proxy() {
+  local prompt="${1:-Selecciona un proxy}"
+  local subs=() sub
+  while IFS= read -r sub; do
+    [[ -n "$sub" ]] && subs+=("$sub")
+  done < <(list_subs)
+  if [[ ${#subs[@]} -eq 0 ]]; then
+    err "No hay proxies configurados."
+    return 1
+  fi
+  echo "  $prompt:" >&2
+  local i
+  for (( i=0; i<${#subs[@]}; i++ )); do
+    printf '    %s%d)%s %s\n' "$C_BOLD" "$((i+1))" "$C_RESET" "${subs[$i]}" >&2
+  done
+  local sel
+  read -rp "  Número: " sel
+  if ! [[ "$sel" =~ ^[0-9]+$ ]] || (( sel < 1 || sel > ${#subs[@]} )); then
+    err "Selección inválida."
+    return 1
+  fi
+  printf '%s' "${subs[$((sel-1))]}"
+}
+
+# ------------------------------------------------------------ flujo de alta
+choose_subdomain_dns() {
+  local provider="$1"
+  local list_json subs=() sub sel
+  log "  Consultando subdominios existentes en ${provider}..."
+  if ! list_json="$(remote dns-list "$provider" 2>/dev/null)"; then
+    warn "No se pudo listar DNS (${provider}); escribe el subdominio manualmente."
+    list_json=""
+  fi
+  if [[ -n "$list_json" ]]; then
+    while IFS= read -r sub; do
+      [[ -n "$sub" ]] && subs+=("$sub")
+    done < <(jq -r '.[]' <<<"$list_json" 2>/dev/null || true)
+  fi
+  if [[ ${#subs[@]} -gt 0 ]]; then
+    echo "  Subdominios en ${provider} (${#subs[@]}):" >&2
+    local i
+    for (( i=0; i<${#subs[@]}; i++ )); do
+      printf '    %s%3d)%s %s\n' "$C_BOLD" "$((i+1))" "$C_RESET" "${subs[$i]}" >&2
+    done
+    echo "    ${C_BOLD}  0)${C_RESET} crear uno nuevo" >&2
+    read -rp "  Elige número o escribe un subdominio nuevo: " sel
+  else
+    read -rp "  Subdominio (sin .${BASE_DOMAIN}): " sel
+  fi
+  if [[ -z "$sel" || "$sel" == "0" ]]; then
+    read -rp "  Nuevo subdominio: " sel
+  elif [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#subs[@]} )); then
+    sel="${subs[$((sel-1))]}"
+  fi
+  printf '%s' "$sel" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]'
+}
+
+create_proxy() {
+  local sub="${1:-}" lport_input="${2:-}" provider="${3:-$DNS_PROVIDER}"
+  ensure_local_state
+  ensure_remote
+  [[ -n "$sub" ]] || die "falta el subdominio"
+  sub="$(printf '%s' "$sub" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  [[ "$sub" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "subdominio inválido: $sub"
+  case "$provider" in
+    hostinger|cloudflare) ;;
+    *) die "proveedor DNS inválido: $provider" ;;
+  esac
+
+  if grep -qx "$sub" < <(list_subs); then
+    die "el proxy '${sub}' ya existe"
+  fi
+
+  local lport
+  if [[ -n "$lport_input" ]]; then
+    validate_port_number "$lport_input" || die "puerto local inválido: $lport_input"
+    lport="$lport_input"
+    if local_port_in_use "$lport"; then
+      warn "El puerto local ${lport} ya está en uso; se usará tal cual (se asume que tu app corre ahí)."
+    fi
+  else
+    lport="$(pick_local_port "app local" "$LOCAL_PORT_MIN" "$LOCAL_PORT_MAX")"
+    log "  Puerto local automático: ${lport}"
+  fi
+
+  if local_uses_port "$lport"; then
+    die "el puerto local ${lport} ya está asignado a otro proxy"
+  fi
+
+  local lctrl
+  lctrl="$(pick_local_control_port "$lport")"
+
+  log "  Creando proxy ${sub}.${BASE_DOMAIN} en el servidor (${provider})..."
+  local out result
+  if ! out="$(remote add "$sub" "$provider" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    die "no se pudo crear el proxy en el servidor"
+  fi
+  printf '%s\n' "$out" | grep -v '^PROXY_RESULT_JSON=' >&2 || true
+  result="$(printf '%s\n' "$out" | sed -n 's/^PROXY_RESULT_JSON=//p' | tail -n1)"
+  [[ -n "$result" ]] || die "el servidor no devolvió resultado para ${sub}"
+
+  local http_port ctrl_port fqdn server_ip
+  http_port="$(jq -r '.server_http_port' <<<"$result")"
+  ctrl_port="$(jq -r '.server_control_port' <<<"$result")"
+  fqdn="$(jq -r '.fqdn' <<<"$result")"
+  server_ip="$(jq -r '.server_ip // empty' <<<"$result")"
+
+  local entry
+  entry="$(jq -n --arg s "$sub" --argjson lp "$lport" --argjson lc "$lctrl" \
+    --argjson hp "$http_port" --argjson cp "$ctrl_port" --arg ts "$(now)" '{
+      subdomain: $s,
+      local_port: $lp,
+      local_control_port: $lc,
+      server_http_port: $hp,
+      server_control_port: $cp,
+      client_pid: null,
+      legacy: false,
+      created_at: $ts
+    }')"
+  local_set_entry "$sub" "$entry"
+
+  log "  Levantando cliente local..."
+  start_client "$sub" "$lport" "$lctrl" "$ctrl_port"
+  if wait_connected "$sub" 12; then
+    ok "Túnel conectado."
+  else
+    warn "El cliente aún no aparece conectado; revisa ${CONFIG_DIR}/logs/${sub}.log"
+  fi
+
+  echo ""
+  printf '%s%s  ✔ PROXY LISTO%s\n' "$C_BOLD" "$C_GREEN" "$C_RESET"
+  printf '  %sURL pública:%s      https://%s\n' "$C_DIM" "$C_RESET" "$fqdn"
+  printf '  %sServidor:%s         %s  (HTTP interno %s / control %s)\n' "$C_DIM" "$C_RESET" "${server_ip:--}" "$http_port" "$ctrl_port"
+  printf '  %sPuerto local app:%s %s  (control local %s)\n' "$C_DIM" "$C_RESET" "$lport" "$lctrl"
+  echo ""
+  if tcp_listening "$lport"; then
+    ok "Tu app local ya está escuchando en el puerto ${lport}."
+    printf '  %sÁbrela en:%s https://%s\n' "$C_BOLD" "$C_RESET" "$fqdn"
+  else
+    warn "Tu aplicación local todavía no está corriendo."
+    printf '  %sInicia tu aplicación local en el puerto %s y luego podrás verla en https://%s%s\n' \
+      "$C_BOLD" "$lport" "$fqdn" "$C_RESET"
+  fi
+  echo ""
+}
+
+# ------------------------------------------------------------ flujo acciones
+stop_proxy() {
+  local sub="$1"
+  ensure_local_state
+  ensure_remote
+  local out result
+  if ! out="$(remote stop "$sub" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    die "no se pudo detener ${sub} en el servidor"
+  fi
+  printf '%s\n' "$out" | grep -v '^PROXY_RESULT_JSON=' >&2 || true
+  stop_client "$sub"
+  ok "Proxy ${sub} detenido (cliente local y sitio Nginx)."
+}
+
+start_proxy() {
+  local sub="$1"
+  ensure_local_state
+  ensure_remote
+  local out result
+  if ! out="$(remote start "$sub" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    die "no se pudo iniciar ${sub} en el servidor"
+  fi
+  printf '%s\n' "$out" | grep -v '^PROXY_RESULT_JSON=' >&2 || true
+  result="$(printf '%s\n' "$out" | sed -n 's/^PROXY_RESULT_JSON=//p' | tail -n1)"
+
+  local remote_json entry lport lctrl ctrl_port
+  remote_json="$(fetch_remote_json)"
+  entry="$(jq -c --arg s "$sub" '.proxies[$s]' <<<"$remote_json")"
+  [[ "$entry" != "null" && -n "$entry" ]] || die "el proxy ${sub} no existe en el servidor"
+  ctrl_port="$(jq -r '.server_control_port' <<<"$entry")"
+
+  if ! local_has "$sub" || [[ -z "$(local_get "$sub" local_port)" ]]; then
+    local lport_new
+    read -rp "  Puerto local para ${sub} (vacío = automático): " lport_new
+    if [[ -z "$lport_new" ]]; then
+      lport_new="$(pick_local_port "app local" "$LOCAL_PORT_MIN" "$LOCAL_PORT_MAX")"
+    fi
+    validate_port_number "$lport_new" || die "puerto local inválido"
+    lport="$lport_new"
+    lctrl="$(pick_local_control_port "$lport")"
+    local_set_entry "$sub" "$(jq -n --arg s "$sub" --argjson lp "$lport" --argjson lc "$lctrl" \
+      --argjson cp "$ctrl_port" --arg ts "$(now)" '{
+        subdomain: $s, local_port: $lp, local_control_port: $lc,
+        server_control_port: $cp, client_pid: null, legacy: false, created_at: $ts
+      }')"
+  else
+    lport="$(local_get "$sub" local_port)"
+    lctrl="$(local_get "$sub" local_control_port)"
+    [[ -n "$lctrl" ]] || { lctrl="$(pick_local_control_port "$lport")"; local_update_entry "$sub" "$(jq -n --argjson lc "$lctrl" '{local_control_port: $lc}')"; }
+  fi
+
+  start_client "$sub" "$lport" "$lctrl" "$ctrl_port"
+  if wait_connected "$sub" 12; then ok "Túnel conectado."; else warn "El cliente aún no aparece conectado."; fi
+  if ! tcp_listening "$lport"; then
+    printf '  %sInicia tu aplicación local en el puerto %s para verla en https://%s.%s%s\n' \
+      "$C_BOLD" "$lport" "$sub" "$BASE_DOMAIN" "$C_RESET"
+  fi
+  : "$result"
+}
+
+modify_port() {
+  local sub="$1" new_port="${2:-}"
+  ensure_local_state
+  ensure_remote
+  local_has "$sub" || die "no hay datos locales para ${sub}; ejecuta start primero"
+  local old_port
+  old_port="$(local_get "$sub" local_port)"
+  if [[ -z "$new_port" ]]; then
+    read -rp "  Puerto local actual: ${old_port:-?}. Nuevo puerto (vacío = automático): " new_port
+  fi
+  local lport
+  if [[ -z "$new_port" ]]; then
+    lport="$(pick_local_port "app local" "$LOCAL_PORT_MIN" "$LOCAL_PORT_MAX")"
+  else
+    validate_port_number "$new_port" || die "puerto local inválido: $new_port"
+    lport="$new_port"
+    if local_port_in_use "$lport"; then
+      warn "El puerto local ${lport} ya está en uso; se usará tal cual."
+    fi
+  fi
+
+  local remote_json entry ctrl_port lctrl
+  remote_json="$(fetch_remote_json)"
+  entry="$(jq -c --arg s "$sub" '.proxies[$s]' <<<"$remote_json")"
+  [[ "$entry" != "null" && -n "$entry" ]] || die "el proxy ${sub} no existe en el servidor"
+  ctrl_port="$(jq -r '.server_control_port' <<<"$entry")"
+  lctrl="$(local_get "$sub" local_control_port)"
+  if [[ -z "$lctrl" ]]; then
+    lctrl="$(pick_local_control_port "$lport")"
+    local_update_entry "$sub" "$(jq -n --argjson lc "$lctrl" '{local_control_port: $lc}')"
+  fi
+
+  stop_client "$sub"
+  local_update_entry "$sub" "$(jq -n --argjson lp "$lport" '{local_port: $lp, client_pid: null}')"
+  start_client "$sub" "$lport" "$lctrl" "$ctrl_port"
+  if wait_connected "$sub" 12; then ok "Túnel reconectado."; else warn "El cliente aún no aparece conectado."; fi
+  printf '  %sNuevo puerto local para %s: %s%s\n' "$C_BOLD" "$sub" "$lport" "$C_RESET"
+  if ! tcp_listening "$lport"; then
+    printf '  %sInicia tu aplicación local en el puerto %s para verla en https://%s.%s%s\n' \
+      "$C_BOLD" "$lport" "$sub" "$BASE_DOMAIN" "$C_RESET"
+  fi
+}
+
+delete_proxy() {
+  local sub="$1" confirm="${2:-}"
+  ensure_local_state
+  ensure_remote
+  if [[ -z "$confirm" ]]; then
+    read -rp "  ¿Eliminar el proxy ${sub}? (s/N): " confirm
+    [[ "$confirm" =~ ^[sS]$ ]] || { warn "Cancelado."; return 0; }
+  fi
+  local out
+  if ! out="$(remote remove "$sub" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    die "no se pudo eliminar ${sub}"
+  fi
+  printf '%s\n' "$out" | grep -v '^PROXY_RESULT_JSON=' >&2 || true
+  stop_client "$sub"
+  if local_has "$sub"; then local_delete_entry "$sub"; fi
+  ok "Proxy ${sub} eliminado."
+}
+
+# ------------------------------------------------------------------ menú
+menu_create() {
+  local provider="$DNS_PROVIDER"
+  read -rp "  Proveedor DNS [hostinger/cloudflare] (Enter = ${provider}): " p
+  if [[ -n "$p" ]]; then
+    case "$p" in
+      hostinger|cloudflare) provider="$p" ;;
+      *) err "Proveedor inválido; usando ${provider}." ;;
+    esac
+  fi
+  local sub
+  sub="$(choose_subdomain_dns "$provider")"
+  [[ -n "$sub" ]] || { err "Subdominio vacío."; return 1; }
+  local lport
+  read -rp "  Puerto local para tu app (Enter = automático ${LOCAL_PORT_MIN}-${LOCAL_PORT_MAX}): " lport
+  create_proxy "$sub" "$lport" "$provider"
+}
+
+menu_loop() {
+  ensure_local_state
+  ensure_remote
+  while true; do
+    show_table || true
+    echo "  ${C_BOLD}1)${C_RESET} Crear nuevo proxy"
+    echo "  ${C_BOLD}2)${C_RESET} Parar proxy"
+    echo "  ${C_BOLD}3)${C_RESET} Iniciar proxy"
+    echo "  ${C_BOLD}4)${C_RESET} Modificar puerto local"
+    echo "  ${C_BOLD}5)${C_RESET} Eliminar proxy"
+    echo "  ${C_BOLD}6)${C_RESET} Refrescar"
+    echo "  ${C_BOLD}0)${C_RESET} Salir"
+    echo ""
+    read -rp "  Opción: " opt || exit 0
+    case "$opt" in
+      1)
+        menu_create || true
+        echo ""
+        read -rp "  Enter para continuar..." _ || true
+        ;;
+      2)
+        local sub
+        if sub="$(select_proxy "Parar proxy")"; then
+          stop_proxy "$sub" || true
+        fi
+        echo ""
+        read -rp "  Enter para continuar..." _ || true
+        ;;
+      3)
+        local sub
+        if sub="$(select_proxy "Iniciar proxy")"; then
+          start_proxy "$sub" || true
+        fi
+        echo ""
+        read -rp "  Enter para continuar..." _ || true
+        ;;
+      4)
+        local sub
+        if sub="$(select_proxy "Modificar puerto local")"; then
+          modify_port "$sub" || true
+        fi
+        echo ""
+        read -rp "  Enter para continuar..." _ || true
+        ;;
+      5)
+        local sub
+        if sub="$(select_proxy "Eliminar proxy")"; then
+          delete_proxy "$sub" || true
+        fi
+        echo ""
+        read -rp "  Enter para continuar..." _ || true
+        ;;
+      6)
+        show_table || true
+        ;;
+      0)
+        echo "  Hasta luego."
+        exit 0
+        ;;
+      *)
+        warn "Opción inválida."
+        ;;
+    esac
+  done
+}
+
+usage() {
+  cat <<EOF
+Uso: proxy-terryhosft [comando]
+
+Sin argumentos abre el menú interactivo.
+
+Comandos:
+  list                              Muestra la tabla de proxies
+  create <sub> [puerto_local] [prov] Crea un proxy (prov: hostinger|cloudflare)
+  stop <sub>                        Detiene un proxy (cliente + Nginx/service)
+  start <sub>                       Inicia un proxy detenido
+  set-port <sub> [puerto_local]     Cambia el puerto local y reinicia cliente
+  delete <sub>                      Elimina un proxy gestionado
+  refresh                           Refresca la tabla
+EOF
+}
+
+main() {
+  require_tools
+  load_config
+  ensure_local_state
+  local cmd="${1:-menu}"
+  [[ $# -gt 0 ]] && shift || true
+  case "$cmd" in
+    menu)     menu_loop ;;
+    list|refresh)
+      show_table
+      ;;
+    create)
+      create_proxy "${1:-}" "${2:-}" "${3:-$DNS_PROVIDER}"
+      show_table
+      ;;
+    stop)
+      [[ $# -ge 1 ]] || die "uso: stop <subdominio>"
+      stop_proxy "$1"
+      show_table
+      ;;
+    start)
+      [[ $# -ge 1 ]] || die "uso: start <subdominio>"
+      start_proxy "$1"
+      show_table
+      ;;
+    set-port|modify-port)
+      [[ $# -ge 1 ]] || die "uso: set-port <subdominio> [puerto_local]"
+      modify_port "$1" "${2:-}"
+      show_table
+      ;;
+    delete|remove)
+      [[ $# -ge 1 ]] || die "uso: delete <subdominio>"
+      delete_proxy "$1" "${2:-}"
+      show_table
+      ;;
+    -h|--help|help) usage ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"
